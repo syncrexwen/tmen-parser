@@ -31,8 +31,13 @@ STANDARD_RATES = {
 # 常见单位，用于在 Config 流中识别“单位”字段
 KNOWN_UNITS = {
     "mmHg", "kPa", "cmH2O", "mV", "uV", "μV", "V", "A", "mA",
-    "μA", "%", "Hz", "kPa", "L/min", "ml/min", "℃", "°C",
+    "μA", "%", "Hz", "kPa", "L/min", "ml/min", "mL/min",
+    "L/M", "mL/M", "ml/M", "℃", "°C",
 }
+
+# Event 流中每条事件记录里、标签字符串之前的固定 4 字节标记（0x007D99F8）
+# 用于定位事件标签及其样本序号（已在本实验室两批 .tmen 数据上验证）
+_EVENT_MARKER = b"\xf8\x99\x7d\x00"
 
 # 设备型号 / 序列号 / 通道名等可打印字符串的宽松匹配
 _RE_WORD = re.compile(rb"[A-Za-z][A-Za-z0-9_%\-/]{1,31}")
@@ -63,6 +68,17 @@ class Channel:
 
 
 @dataclass
+class Event:
+    """一条事件标记（Event 流中的标签及其采样点序号）。"""
+
+    sample_index: int
+    tag: str
+
+    def time(self, sampling_rate: float) -> float:
+        return self.sample_index / sampling_rate if sampling_rate else 0.0
+
+
+@dataclass
 class TMENFile:
     """解析后的 ``.tmen`` 文件。"""
 
@@ -71,6 +87,7 @@ class TMENFile:
     serial: str
     sampling_rate: float
     channels: list[Channel] = field(default_factory=list)
+    events: list[Event] = field(default_factory=list)
     metadata: dict = field(default_factory=dict)
 
     @property
@@ -199,6 +216,38 @@ def _extract_channel_labels(config: bytes, n_channels: int) -> tuple[list[str], 
     return names[:n_channels], units[:n_channels]
 
 
+def _parse_events(event_data: bytes) -> list[Event]:
+    """从 ``Event`` 流中解析事件标记。
+
+    每条事件记录中，标签（UTF-16LE、NUL 结尾）之前紧邻一个固定 4 字节标记
+    ``_EVENT_MARKER``，而该标记前 0x14 字节处存有样本序号（int32 小端）。
+    该解析为尽力而为；若结构不符则返回空列表。
+    """
+    events: list[Event] = []
+    pos = 0
+    while True:
+        m = event_data.find(_EVENT_MARKER, pos)
+        if m < 0:
+            break
+        if m < 0x14:
+            pos = m + len(_EVENT_MARKER)
+            continue
+        sidx = struct.unpack_from("<i", event_data, m - 0x14)[0]
+        p = m + len(_EVENT_MARKER)
+        chars: list[str] = []
+        while p + 1 < len(event_data):
+            c = struct.unpack_from("<H", event_data, p)[0]
+            p += 2
+            if c == 0:
+                break
+            chars.append(chr(c) if 0 < c < 0x10000 else "")
+        tag = "".join(chars)
+        if 0 <= sidx < 10**9 and tag.strip():
+            events.append(Event(sample_index=sidx, tag=tag))
+        pos = p
+    return events
+
+
 def parse_tmen(path: str, sampling_rate: Optional[float] = None) -> TMENFile:
     """解析 ``.tmen`` 文件。
 
@@ -213,6 +262,7 @@ def parse_tmen(path: str, sampling_rate: Optional[float] = None) -> TMENFile:
     try:
         config = _read_stream(ole, "Config")
         index = _read_stream(ole, "Index")
+        event = _read_stream(ole, "Event")
 
         channels = _extract_channels(ole)
         if not channels:
@@ -226,6 +276,8 @@ def parse_tmen(path: str, sampling_rate: Optional[float] = None) -> TMENFile:
             ch.name = nm
             ch.unit = un
 
+        events = _parse_events(event)
+
         meta = {
             "streams": _stream_names(ole),
             "strings_in_config": [s.decode("ascii", "replace") for s in _iter_strings(config)],
@@ -237,6 +289,7 @@ def parse_tmen(path: str, sampling_rate: Optional[float] = None) -> TMENFile:
             serial=serial,
             sampling_rate=fs or 0.0,
             channels=channels,
+            events=events,
             metadata=meta,
         )
     finally:

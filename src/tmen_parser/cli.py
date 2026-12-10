@@ -67,6 +67,11 @@ def _print_info(tmen: TMENFile) -> None:
     for ch in tmen.channels:
         print(f"通道 {ch.index}：名称={ch.name or '?'}  单位={ch.unit or '?'}  "
               f"点数={ch.sample_count}  范围=[{ch.min:.4g}, {ch.max:.4g}]")
+    if tmen.events:
+        print(f"事件标记（{len(tmen.events)} 条）：")
+        for ev in tmen.events:
+            ts = ev.time(tmen.sampling_rate)
+            print(f"  #{ev.sample_index:>8d}  {ts:9.2f}s（{ts/60:6.2f} min）  {ev.tag}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -99,6 +104,11 @@ def main(argv: list[str] | None = None) -> int:
                 {"index": ch.index, "name": ch.name, "unit": ch.unit,
                  "sample_count": ch.sample_count, "min": ch.min, "max": ch.max}
                 for ch in tmen.channels
+            ],
+            "events": [
+                {"sample_index": ev.sample_index, "tag": ev.tag,
+                 "time_s": ev.time(tmen.sampling_rate)}
+                for ev in tmen.events
             ],
         }
         with open(args.json, "w", encoding="utf-8") as f:
