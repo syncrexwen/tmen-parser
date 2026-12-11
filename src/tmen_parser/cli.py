@@ -72,6 +72,13 @@ def _print_info(tmen: TMENFile) -> None:
         for ev in tmen.events:
             ts = ev.time(tmen.sampling_rate)
             print(f"  #{ev.sample_index:>8d}  {ts:9.2f}s（{ts/60:6.2f} min）  {ev.tag}")
+    if tmen.stimulation:
+        st = tmen.stimulation
+        t0 = st["start_sample"] / tmen.sampling_rate
+        t1 = st["end_sample"] / tmen.sampling_rate
+        freq = tmen.sampling_rate / st["mean_interval_samples"] if st["mean_interval_samples"] else 0.0
+        print(f"电刺激：{st['pulse_count']} 个脉冲，起 {t0:.2f}s 止 {t1:.2f}s，"
+              f"平均频率 {freq:.1f} Hz，参数 {[f'{p:.4g}' for p in st['parameters']]}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -110,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
                  "time_s": ev.time(tmen.sampling_rate)}
                 for ev in tmen.events
             ],
+            "stimulation": tmen.stimulation,
         }
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)

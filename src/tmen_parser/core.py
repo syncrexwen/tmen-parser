@@ -35,10 +35,6 @@ KNOWN_UNITS = {
     "L/M", "mL/M", "ml/M", "℃", "°C",
 }
 
-# Event 流中每条事件记录里、标签字符串之前的固定 4 字节标记（0x007D99F8）
-# 用于定位事件标签及其样本序号（已在本实验室两批 .tmen 数据上验证）
-_EVENT_MARKER = b"\xf8\x99\x7d\x00"
-
 # 设备型号 / 序列号 / 通道名等可打印字符串的宽松匹配
 _RE_WORD = re.compile(rb"[A-Za-z][A-Za-z0-9_%\-/]{1,31}")
 _RE_DEVICE = re.compile(rb"BL-\d+[A-Z]?")
@@ -88,6 +84,7 @@ class TMENFile:
     sampling_rate: float
     channels: list[Channel] = field(default_factory=list)
     events: list[Event] = field(default_factory=list)
+    stimulation: dict | None = None
     metadata: dict = field(default_factory=dict)
 
     @property
@@ -217,35 +214,49 @@ def _extract_channel_labels(config: bytes, n_channels: int) -> tuple[list[str], 
 
 
 def _parse_events(event_data: bytes) -> list[Event]:
-    """从 ``Event`` 流中解析事件标记。
+    """从 ``Event`` 流中解析事件标记（按记录结构）。
 
-    每条事件记录中，标签（UTF-16LE、NUL 结尾）之前紧邻一个固定 4 字节标记
-    ``_EVENT_MARKER``，而该标记前 0x14 字节处存有样本序号（int32 小端）。
+    每条记录为固定结构：0x04 处的 int16 为“标签字节数 + 2”，0x10 处为样本序号
+    （int32 小端），0x28 处起为 UTF-16LE 标签（NUL 结尾）。据此逐条推进解析。
     该解析为尽力而为；若结构不符则返回空列表。
     """
     events: list[Event] = []
     pos = 0
-    while True:
-        m = event_data.find(_EVENT_MARKER, pos)
-        if m < 0:
+    while pos + 0x28 <= len(event_data):
+        tag_len = struct.unpack_from("<H", event_data, pos + 4)[0] - 2
+        if tag_len < 2 or tag_len > 64 or pos + 0x28 + tag_len > len(event_data):
             break
-        if m < 0x14:
-            pos = m + len(_EVENT_MARKER)
-            continue
-        sidx = struct.unpack_from("<i", event_data, m - 0x14)[0]
-        p = m + len(_EVENT_MARKER)
-        chars: list[str] = []
-        while p + 1 < len(event_data):
-            c = struct.unpack_from("<H", event_data, p)[0]
-            p += 2
-            if c == 0:
-                break
-            chars.append(chr(c) if 0 < c < 0x10000 else "")
-        tag = "".join(chars)
+        sidx = struct.unpack_from("<i", event_data, pos + 0x10)[0]
+        tag = event_data[pos + 0x28: pos + 0x28 + tag_len].decode("utf-16-le", "replace")
         if 0 <= sidx < 10**9 and tag.strip():
             events.append(Event(sample_index=sidx, tag=tag))
-        pos = p
+        pos += 0x28 + tag_len + 2
     return events
+
+
+def _parse_stimulate(stim_data: bytes) -> dict | None:
+    """从 ``Stimulate`` 流解析电刺激记录（尽力而为）。
+
+    ``Stimulate`` 流为 44 字节的定长记录序列，每条记录 0x28 处为刺激脉冲的样本序号，
+    0x10～0x27 为刺激参数（float32，其中首项通常为刺激强度）。据此统计脉冲次数、
+    起止时间与平均频率。
+    """
+    BLK = 44
+    if len(stim_data) < BLK or len(stim_data) % BLK != 0:
+        return None
+    n = len(stim_data) // BLK
+    indices = [struct.unpack_from("<i", stim_data, i * BLK + 0x28)[0] for i in range(n)]
+    params = [struct.unpack_from("<f", stim_data, 0x10 + o)[0] for o in (0, 4, 8, 12, 16, 20)]
+    diffs = [indices[i + 1] - indices[i] for i in range(n - 1)]
+    if not indices or min(indices) < 0:
+        return None
+    return {
+        "pulse_count": n,
+        "start_sample": min(indices),
+        "end_sample": max(indices),
+        "mean_interval_samples": (sum(diffs) / len(diffs)) if diffs else 0.0,
+        "parameters": params,
+    }
 
 
 def parse_tmen(path: str, sampling_rate: Optional[float] = None) -> TMENFile:
@@ -263,6 +274,7 @@ def parse_tmen(path: str, sampling_rate: Optional[float] = None) -> TMENFile:
         config = _read_stream(ole, "Config")
         index = _read_stream(ole, "Index")
         event = _read_stream(ole, "Event")
+        stimulate = _read_stream(ole, "Stimulate")
 
         channels = _extract_channels(ole)
         if not channels:
@@ -277,6 +289,7 @@ def parse_tmen(path: str, sampling_rate: Optional[float] = None) -> TMENFile:
             ch.unit = un
 
         events = _parse_events(event)
+        stimulation = _parse_stimulate(stimulate)
 
         meta = {
             "streams": _stream_names(ole),
@@ -290,6 +303,7 @@ def parse_tmen(path: str, sampling_rate: Optional[float] = None) -> TMENFile:
             sampling_rate=fs or 0.0,
             channels=channels,
             events=events,
+            stimulation=stimulation,
             metadata=meta,
         )
     finally:
